@@ -1,0 +1,120 @@
+name: Build and publish Marketplace extension
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/publish-marketplace.yml
+      - .vscodeignore
+      - package.json
+      - package-lock.json
+      - src/**
+      - res/**
+      - images/**
+      - '*.md'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact version from package.json
+        required: true
+        type: string
+      publish:
+        description: Publish to Marketplace (unchecked builds and checks only)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: marketplace-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Verify manifest and requested version
+        env:
+          EXPECTED_VERSION: ${{ inputs.version }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          node <<'JS'
+          const p = require('./package.json');
+          if (p.publisher !== 'OrangeX4' || p.name !== 'better-markdown-latex-shortcuts') {
+            throw new Error('Unexpected extension identity');
+          }
+          if (process.env.GITHUB_EVENT_NAME === 'workflow_dispatch' &&
+              p.version !== process.env.EXPECTED_VERSION) {
+            throw new Error(`Requested version does not match package.json (${p.version})`);
+          }
+          if (process.env.PUBLISH === 'true' && process.env.GITHUB_REF !== 'refs/heads/main') {
+            throw new Error('Publishing is only allowed from main');
+          }
+          JS
+      - name: Reject existing Marketplace version
+        if: github.event_name == 'workflow_dispatch' && inputs.publish
+        run: |
+          npm exec --yes --package=@vscode/vsce@4.1.1 -- vsce show OrangeX4.better-markdown-latex-shortcuts --json > "$RUNNER_TEMP/marketplace.json"
+          node <<'JS'
+          const p = require('./package.json');
+          const market = require(process.env.RUNNER_TEMP + '/marketplace.json');
+          if (market.versions.some(v => v.version === p.version)) {
+            throw new Error(`Version ${p.version} is already published`);
+          }
+          JS
+      - name: Install locked build dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Compile and package extension
+        run: |
+          mkdir -p dist
+          npm exec --yes --package=@vscode/vsce@4.1.1 -- vsce package --no-yarn --no-dependencies --out dist/extension.vsix
+          node --check out/extension.js
+      - name: Check packaged identity and entrypoint
+        run: |
+          python3 - <<'PY'
+          import json
+          import zipfile
+          from pathlib import Path
+
+          manifest = json.loads(Path("package.json").read_text())
+          with zipfile.ZipFile("dist/extension.vsix") as archive:
+              assert archive.testzip() is None
+              packaged = json.loads(archive.read("extension/package.json"))
+              for key in ("name", "publisher", "version", "main"):
+                  assert packaged[key] == manifest[key], key
+              entry = "extension/" + packaged["main"].removeprefix("./")
+              assert archive.read(entry) == Path(packaged["main"]).read_bytes()
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: extension-vsix
+          path: dist/extension.vsix
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment:
+      name: marketplace
+      url: https://marketplace.visualstudio.com/items?itemName=OrangeX4.better-markdown-latex-shortcuts
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: extension-vsix
+          path: dist/
+      - name: Publish tested VSIX with OIDC
+        run: npm exec --yes --package=@vscode/vsce@4.1.1 -- vsce publish --oidc --packagePath dist/extension.vsix
